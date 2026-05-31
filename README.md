@@ -139,7 +139,7 @@ Records all commands on a Redis server to a log file. Runs until
 ### Usage
 
 ```
-usage: recorder.py [-h] [--url URL] [--ignore CMD,...] [-v LEVEL] logfile
+usage: recorder.py [-h] [--url URL] [--ignore CMD,...] [--keymatch PATTERN] [-v LEVEL] logfile
 
 positional arguments:
   logfile              Path to the output log file
@@ -149,6 +149,9 @@ options:
   --url URL            Redis connection URL (overrides REDIS_URL env var)
   --ignore CMD,...     Comma-separated Redis commands to exclude from the log
                        (case-insensitive, e.g. GET,HGET,SCAN, default: none)
+  --keymatch PATTERN   Glob pattern for keys to record (may be repeated;
+                       records command if any pattern matches,
+                       e.g. RRR:STORAGE:* or ID:[123]?:*)
   -v LEVEL, --verbose LEVEL
                        Verbosity level (1+ prints each recorded command
                        in real time, 2+ also prints ignored commands,
@@ -161,7 +164,7 @@ options:
 |------|-----------|
 | `-v 0` (default) | Silent — only startup and shutdown messages |
 | `-v 1` | Print each recorded command as it is written to the log |
-| `-v 2` | Also print commands matched by `--ignore`, suffixed with `(IGNORED)` |
+| `-v 2` | Also print commands matched by `--ignore` (suffixed `(IGNORED)`) and commands skipped by `--keymatch` (suffixed `(KEY-SKIPPED)`) |
 
 Example `-v 1` output:
 
@@ -195,6 +198,25 @@ Confirm what is being ignored (prints ignored commands with `(IGNORED)`):
 
 ```bash
 REDIS_URL=redis://localhost:6379 python recorder.py --ignore GET -v 2 session.log
+```
+
+Record only keys matching a namespace:
+
+```bash
+REDIS_URL=redis://localhost:6379 python recorder.py --keymatch 'RRR:STORAGE:*' session.log
+```
+
+Record keys matching any of several patterns:
+
+```bash
+REDIS_URL=redis://localhost:6379 python recorder.py \
+    --keymatch 'RRR:STORAGE:*' --keymatch 'ID:[123]?:*' session.log
+```
+
+See what is being key-skipped:
+
+```bash
+REDIS_URL=redis://localhost:6379 python recorder.py --keymatch 'RRR:*' -v 2 session.log
 ```
 
 Record from a Unix socket:
@@ -248,6 +270,33 @@ python recorder.py --ignore GET,HGET,SCAN session.log
 Command names are accepted case-insensitively. At `-v 2` each ignored command
 is printed to stdout with `(IGNORED)` appended so you can confirm what is being
 filtered, but it is never written to the log file.
+
+**Key pattern filtering (`--keymatch`)**
+
+You can limit recording to only commands whose first argument (the primary key)
+matches a glob pattern. The syntax is the same as Redis's own `KEYS` and `SCAN`
+pattern matching:
+
+| Wildcard | Meaning |
+|----------|---------|
+| `*` | Any sequence of characters (including none) |
+| `?` | Exactly one character |
+| `[abc]` | One of the listed characters |
+
+Pass `--keymatch` multiple times to supply several patterns; a command is
+recorded if its key matches **any** of them:
+
+```bash
+python recorder.py \
+    --keymatch 'RRR:STORAGE:*' \
+    --keymatch 'REDIS:CHANNEL:??' \
+    --keymatch 'ID:[123]?:*' \
+    session.log
+```
+
+Matching is case-sensitive. Commands that have no key argument (e.g. `FLUSHDB`,
+`DBSIZE`) are skipped when any `--keymatch` pattern is active. At `-v 2` each
+skipped command is printed to stdout with `(KEY-SKIPPED)` appended.
 
 ---
 

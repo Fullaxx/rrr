@@ -20,11 +20,16 @@ flag. Both TCP and Unix socket URLs are supported:
 Use --ignore to exclude specific commands from the log (e.g. read-only
 commands that are not needed for replay).
 
+Use --keymatch to record only commands whose key matches a glob pattern
+(e.g. 'RRR:STORAGE:*'). The flag may be repeated; a command is recorded if
+its key matches any of the supplied patterns.
+
 The resulting log file can be replayed with replay.py.
 '''
 
 import argparse
 import base64
+import fnmatch
 import json
 import os
 import re
@@ -180,7 +185,7 @@ def format_command(entry):
 	return f'[db={entry["db"]}] {" ".join(parts)}'
 
 
-def run_recorder(url, logfile, verbose, ignore_commands):
+def run_recorder(url, logfile, verbose, ignore_commands, keymatch_patterns):
 	'''Connect to Redis and stream all commands to logfile until interrupted.
 
 	Uses the Redis MONITOR command, which causes the server to forward a copy
@@ -191,6 +196,9 @@ def run_recorder(url, logfile, verbose, ignore_commands):
 	When verbose > 0, each recorded command is printed to stdout in real time.
 	Commands in ignore_commands are not written to the log; at verbose >= 2
 	they are printed with "(IGNORED)" appended.
+	When keymatch_patterns is non-empty, only commands whose first argument
+	matches at least one glob pattern are written; at verbose >= 2 skipped
+	commands are printed with "(KEY-SKIPPED)" appended.
 	'''
 	client = redis.from_url(url, decode_responses=False)
 
@@ -210,6 +218,18 @@ def run_recorder(url, logfile, verbose, ignore_commands):
 						if verbose >= 2:
 							print(format_command(entry) + ' (IGNORED)', flush=True)
 						continue
+					if keymatch_patterns:
+						if not command['args']:
+							if verbose >= 2:
+								print(format_command(entry) + ' (KEY-SKIPPED)', flush=True)
+							continue
+						key = command['args'][0]
+						if isinstance(key, bytes):
+							key = key.decode('utf-8', errors='replace')
+						if not any(fnmatch.fnmatchcase(key, p) for p in keymatch_patterns):
+							if verbose >= 2:
+								print(format_command(entry) + ' (KEY-SKIPPED)', flush=True)
+							continue
 					f.write(json.dumps(entry) + '\n')
 					f.flush()
 					count += 1
@@ -244,6 +264,13 @@ def main():
 		help='Comma-separated Redis commands to exclude from the log (case-insensitive, e.g. GET,HGET,SCAN)',
 	)
 	parser.add_argument(
+		'--keymatch',
+		action='append',
+		default=[],
+		metavar='PATTERN',
+		help='Glob pattern for keys to record (may be repeated; records command if any pattern matches, e.g. RRR:STORAGE:* or ID:[123]?:*)',
+	)
+	parser.add_argument(
 		'-v', '--verbose',
 		type=int,
 		default=0,
@@ -258,7 +285,7 @@ def main():
 		sys.exit(1)
 
 	try:
-		run_recorder(args.url, args.logfile, args.verbose, ignore_commands)
+		run_recorder(args.url, args.logfile, args.verbose, ignore_commands, args.keymatch)
 	except redis.exceptions.ConnectionError as exc:
 		print(f'Error: Could not connect to Redis: {exc}', file=sys.stderr, flush=True)
 		sys.exit(1)
