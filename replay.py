@@ -23,8 +23,9 @@ flag. Both TCP and Unix socket URLs are supported:
     unix://[:password@]/path/to/socket[?db=N]
 
 Commands that are meaningless or potentially harmful to replay (MONITOR, QUIT,
-AUTH) are skipped automatically.  All other commands — including FLUSHDB,
-EXPIRE, DEL, HSET, LPUSH, ZADD, etc. — are replayed exactly as recorded.
+AUTH) are skipped automatically.  Use --ignore to exclude additional commands
+at runtime.  All other commands — including FLUSHDB, EXPIRE, DEL, HSET,
+LPUSH, ZADD, etc. — are replayed exactly as recorded.
 '''
 
 import argparse
@@ -79,12 +80,14 @@ def format_command(db, cmd, args):
 	return f'[db={db}] {" ".join(parts)}'
 
 
-def replay_once(client, logfile, speed, no_delay, verbose):
+def replay_once(client, logfile, speed, no_delay, verbose, ignore_commands):
 	'''Replay every command in logfile against client.
 
 	Returns a (succeeded, failed) tuple.  Handles database switching
 	automatically by issuing SELECT when the recorded db index changes.
 	When verbose > 0, prints each command to stdout as it is sent.
+	Commands in ignore_commands are not sent to Redis; at verbose >= 2
+	they are printed with "(IGNORED)" appended.
 	'''
 	succeeded = 0
 	failed = 0
@@ -113,6 +116,11 @@ def replay_once(client, logfile, speed, no_delay, verbose):
 			if cmd in SKIP_COMMANDS:
 				continue
 
+			if cmd in ignore_commands:
+				if verbose >= 2:
+					print(format_command(db, cmd, args) + ' (IGNORED)', flush=True)
+				continue
+
 			# Switch to the correct database if the recorded db changed.
 			if db != current_db:
 				client.execute_command('SELECT', db)
@@ -138,7 +146,7 @@ def replay_once(client, logfile, speed, no_delay, verbose):
 	return succeeded, failed
 
 
-def run_replay(url, logfile, loop, speed, no_delay, verbose):
+def run_replay(url, logfile, loop, speed, no_delay, verbose, ignore_commands):
 	'''Connect to Redis and replay the log file, looping if requested.'''
 	client = redis.from_url(url, decode_responses=False)
 
@@ -153,7 +161,7 @@ def run_replay(url, logfile, loop, speed, no_delay, verbose):
 	try:
 		while True:
 			iteration += 1
-			succeeded, failed = replay_once(client, logfile, speed, no_delay, verbose)
+			succeeded, failed = replay_once(client, logfile, speed, no_delay, verbose, ignore_commands)
 			attempted = succeeded + failed
 			summary = f'{attempted} attempted, {succeeded} succeeded, {failed} failed'
 			print(f'Pass {iteration} complete: {summary}.', flush=True)
@@ -198,13 +206,20 @@ def main():
 		help='Replay as fast as possible, ignoring recorded timestamps',
 	)
 	parser.add_argument(
+		'--ignore',
+		default='',
+		metavar='CMD,...',
+		help='Comma-separated Redis commands to skip during replay (case-insensitive, e.g. GET,HGET,SCAN)',
+	)
+	parser.add_argument(
 		'-v', '--verbose',
 		type=int,
 		default=0,
 		metavar='LEVEL',
-		help='Verbosity level (1+ prints each replayed command in real time)',
+		help='Verbosity level (1+ prints each replayed command in real time, 2+ also prints ignored commands)',
 	)
 	args = parser.parse_args()
+	ignore_commands = {cmd.strip().upper() for cmd in args.ignore.split(',') if cmd.strip()}
 
 	if not args.url:
 		print('Error: Redis URL required. Set the REDIS_URL environment variable or use --url.', file=sys.stderr, flush=True)
@@ -215,7 +230,7 @@ def main():
 		sys.exit(1)
 
 	try:
-		run_replay(args.url, args.logfile, args.loop, args.speed, args.no_delay, args.verbose)
+		run_replay(args.url, args.logfile, args.loop, args.speed, args.no_delay, args.verbose, ignore_commands)
 	except redis.exceptions.ConnectionError as exc:
 		print(f'Error: Could not connect to Redis: {exc}', file=sys.stderr, flush=True)
 		sys.exit(1)

@@ -17,6 +17,9 @@ flag. Both TCP and Unix socket URLs are supported:
     rediss://[:password@]host[:port][/db]        (TLS)
     unix://[:password@]/path/to/socket[?db=N]
 
+Use --ignore to exclude specific commands from the log (e.g. read-only
+commands that are not needed for replay).
+
 The resulting log file can be replayed with replay.py.
 '''
 
@@ -177,7 +180,7 @@ def format_command(entry):
 	return f'[db={entry["db"]}] {" ".join(parts)}'
 
 
-def run_recorder(url, logfile, verbose):
+def run_recorder(url, logfile, verbose, ignore_commands):
 	'''Connect to Redis and stream all commands to logfile until interrupted.
 
 	Uses the Redis MONITOR command, which causes the server to forward a copy
@@ -186,6 +189,8 @@ def run_recorder(url, logfile, verbose):
 	which only report the operation type and key name.
 
 	When verbose > 0, each recorded command is printed to stdout in real time.
+	Commands in ignore_commands are not written to the log; at verbose >= 2
+	they are printed with "(IGNORED)" appended.
 	'''
 	client = redis.from_url(url, decode_responses=False)
 
@@ -201,6 +206,10 @@ def run_recorder(url, logfile, verbose):
 					if command['command'] in SKIP_COMMANDS:
 						continue
 					entry = build_entry(command)
+					if command['command'] in ignore_commands:
+						if verbose >= 2:
+							print(format_command(entry) + ' (IGNORED)', flush=True)
+						continue
 					f.write(json.dumps(entry) + '\n')
 					f.flush()
 					count += 1
@@ -229,20 +238,27 @@ def main():
 		help='Redis connection URL (overrides REDIS_URL env var)',
 	)
 	parser.add_argument(
+		'--ignore',
+		default='',
+		metavar='CMD,...',
+		help='Comma-separated Redis commands to exclude from the log (case-insensitive, e.g. GET,HGET,SCAN)',
+	)
+	parser.add_argument(
 		'-v', '--verbose',
 		type=int,
 		default=0,
 		metavar='LEVEL',
-		help='Verbosity level (1+ prints each recorded command in real time)',
+		help='Verbosity level (1+ prints each recorded command in real time, 2+ also prints ignored commands)',
 	)
 	args = parser.parse_args()
+	ignore_commands = {cmd.strip().upper() for cmd in args.ignore.split(',') if cmd.strip()}
 
 	if not args.url:
 		print('Error: Redis URL required. Set the REDIS_URL environment variable or use --url.', file=sys.stderr, flush=True)
 		sys.exit(1)
 
 	try:
-		run_recorder(args.url, args.logfile, args.verbose)
+		run_recorder(args.url, args.logfile, args.verbose, ignore_commands)
 	except redis.exceptions.ConnectionError as exc:
 		print(f'Error: Could not connect to Redis: {exc}', file=sys.stderr, flush=True)
 		sys.exit(1)

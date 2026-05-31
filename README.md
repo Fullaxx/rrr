@@ -139,7 +139,7 @@ Records all commands on a Redis server to a log file. Runs until
 ### Usage
 
 ```
-usage: recorder.py [-h] [--url URL] [-v LEVEL] logfile
+usage: recorder.py [-h] [--url URL] [--ignore CMD,...] [-v LEVEL] logfile
 
 positional arguments:
   logfile              Path to the output log file
@@ -147,9 +147,12 @@ positional arguments:
 options:
   -h, --help           show this help message and exit
   --url URL            Redis connection URL (overrides REDIS_URL env var)
+  --ignore CMD,...     Comma-separated Redis commands to exclude from the log
+                       (case-insensitive, e.g. GET,HGET,SCAN, default: none)
   -v LEVEL, --verbose LEVEL
                        Verbosity level (1+ prints each recorded command
-                       in real time, default: 0)
+                       in real time, 2+ also prints ignored commands,
+                       default: 0)
 ```
 
 ### Verbosity levels
@@ -158,6 +161,7 @@ options:
 |------|-----------|
 | `-v 0` (default) | Silent — only startup and shutdown messages |
 | `-v 1` | Print each recorded command as it is written to the log |
+| `-v 2` | Also print commands matched by `--ignore`, suffixed with `(IGNORED)` |
 
 Example `-v 1` output:
 
@@ -181,6 +185,18 @@ Record and watch every command as it arrives:
 REDIS_URL=redis://localhost:6379 python recorder.py -v 1 session.log
 ```
 
+Record, excluding read commands from the log:
+
+```bash
+REDIS_URL=redis://localhost:6379 python recorder.py --ignore GET,HGET,LRANGE,SCAN session.log
+```
+
+Confirm what is being ignored (prints ignored commands with `(IGNORED)`):
+
+```bash
+REDIS_URL=redis://localhost:6379 python recorder.py --ignore GET -v 2 session.log
+```
+
 Record from a Unix socket:
 
 ```bash
@@ -196,8 +212,13 @@ python recorder.py --url redis://:secret@redis.example.com session.log
 ### What gets recorded
 
 All commands sent by all clients are captured, including reads (`GET`, `HGET`,
-`LRANGE`, etc.) and writes. The following commands are silently skipped because
-they are connection-lifecycle or introspective operations with no data state:
+`LRANGE`, etc.) and writes, subject to two layers of filtering:
+
+**Always-skipped commands (built-in)**
+
+The following commands are unconditionally dropped regardless of any flags.
+They are connection-lifecycle or introspective operations that carry no data
+state and would break or be meaningless during replay:
 
 | Skipped | Reason |
 |---------|--------|
@@ -212,6 +233,22 @@ they are connection-lifecycle or introspective operations with no data state:
 | `OBJECT` | Key encoding introspection |
 | `WAIT` | Replica synchronisation barrier |
 
+**User-ignored commands (`--ignore`)**
+
+You can exclude additional commands from the log using the `--ignore` flag.
+Unlike the always-skipped commands above, these are not inherently
+unreplayable — they are simply commands you have chosen not to capture for a
+given session. A common use case is omitting read-only commands that do not
+affect Redis state and are not needed for replay:
+
+```bash
+python recorder.py --ignore GET,HGET,SCAN session.log
+```
+
+Command names are accepted case-insensitively. At `-v 2` each ignored command
+is printed to stdout with `(IGNORED)` appended so you can confirm what is being
+filtered, but it is never written to the log file.
+
 ---
 
 ## replay.py
@@ -222,7 +259,7 @@ Exits normally at end-of-file, or runs until `Ctrl+C` when `--loop` is used.
 ### Usage
 
 ```
-usage: replay.py [-h] [--url URL] [--loop] [--speed MULT] [--no-delay] [-v LEVEL] logfile
+usage: replay.py [-h] [--url URL] [--loop] [--speed MULT] [--no-delay] [--ignore CMD,...] [-v LEVEL] logfile
 
 positional arguments:
   logfile        Path to the input log file
@@ -234,9 +271,13 @@ options:
   --speed MULT   Playback speed multiplier — 2.0 = twice as fast,
                  0.5 = half speed (default: 1.0)
   --no-delay     Replay as fast as possible, ignoring timestamps
+  --ignore CMD,...
+                 Comma-separated Redis commands to skip during replay
+                 (case-insensitive, e.g. GET,HGET,SCAN, default: none)
   -v LEVEL, --verbose LEVEL
                  Verbosity level (1+ prints each replayed command
-                 in real time, default: 0)
+                 in real time, 2+ also prints ignored commands,
+                 default: 0)
 ```
 
 ### Verbosity levels
@@ -245,6 +286,7 @@ options:
 |------|-----------|
 | `-v 0` (default) | Silent — only startup, summary, and warning messages |
 | `-v 1` | Print each command as it is sent to Redis |
+| `-v 2` | Also print commands matched by `--ignore`, suffixed with `(IGNORED)` |
 
 Example `-v 1` output:
 
@@ -280,6 +322,18 @@ Loop the log indefinitely against a Unix socket:
 python replay.py --loop --url unix:///var/run/redis/redis.sock session.log
 ```
 
+Replay, skipping any GET commands present in the log:
+
+```bash
+python replay.py --ignore GET,HGET session.log
+```
+
+Confirm what is being ignored during replay:
+
+```bash
+python replay.py --ignore GET,HGET -v 2 session.log
+```
+
 ### Database switching
 
 If the recorded commands span multiple Redis databases, `replay.py` issues
@@ -287,6 +341,12 @@ If the recorded commands span multiple Redis databases, `replay.py` issues
 consecutive log entries. The replayer connects to database 0 initially.
 
 ### Commands skipped during replay
+
+**Always-skipped commands (built-in)**
+
+The following commands are unconditionally dropped regardless of any flags.
+They are connection-lifecycle or session-specific operations that would either
+break the replay connection or are meaningless against the target server:
 
 | Skipped | Reason |
 |---------|--------|
@@ -305,6 +365,20 @@ consecutive log entries. The replayer connects to database 0 initially.
 All other commands — including `FLUSHDB`, `FLUSHALL`, `DEL`, `EXPIRE`,
 `CONFIG SET`, etc. — are replayed as-is. Take care when replaying a log
 that contains destructive commands against a non-empty target.
+
+**User-ignored commands (`--ignore`)**
+
+You can skip additional commands present in the log using the `--ignore` flag.
+Unlike the always-skipped commands above, these are not inherently harmful to
+replay — they are simply commands you have chosen not to send for a given
+session. The relative timing of surrounding commands is preserved regardless.
+
+```bash
+python replay.py --ignore GET,HGET session.log
+```
+
+Command names are accepted case-insensitively. At `-v 2` each ignored command
+is printed to stdout with `(IGNORED)` appended but is not sent to Redis.
 
 ---
 
